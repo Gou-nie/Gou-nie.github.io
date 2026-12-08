@@ -1,5 +1,6 @@
 /**
- * 立回 · RYU vs KEN —— 静态数据
+ * 立回 —— 通用静态数据（常量 / 姿势 / 通用招式 / 角色数据访问）。
+ * 角色定义见 characters/*.js。
  *
  * 纯数据模块：不碰 window / document，SSR 阶段安全。
  * 坐标约定（渲染与判定共用）：
@@ -315,6 +316,9 @@ export const POSES = {
  * 招式帧表（全部以 60Hz tick 计）。
  * box: 命中盒，x 为从身体中心向前的近端偏移，y 为离地中心高度，w/h 为尺寸。
  * height: low 只能蹲防，overhead 只能站防，mid 站蹲都能防。
+ *
+ * 可选 keyframes: [{ frame, pose, ease }] 为多段动作，只影响表现，
+ * 不改变 startup/active/recovery/box。解析见 render.js 的 keyframePose。
  */
 export const MOVES = {
   clp: {
@@ -379,148 +383,40 @@ export const MOVES = {
   },
 };
 
+const own = (table, key) =>
+  (table && Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined);
+
 /**
- * 站立轻/中/重拳脚（街霸6 官方帧表，60Hz）。
- * 血量按 1000 计，SF6 的伤害数值整体除以 10。
- * 硬直由命中帧差反推：
- *   hitstun   = active + recovery + 命中帧差
- *   blockstun = active + recovery + 防御帧差
- * Ryu 与 Ken 的 5MP / 5MK / 5HK 等帧数不同，按角色分开配置。
+ * 角色姿势：fighter.def.poses 优先，未定义的名字回落通用 POSES。
+ * 这样默认角色共用一套姿势，新角色只需覆盖自己不同的部分。
  */
-const RYU_NORMALS = {
-  lp: {
-    id: "lp", label: "轻拳", kind: "normal", pose: "punch",
-    startup: 4, active: 3, recovery: 7,
-    damage: 30, hitstun: 14, blockstun: 9, hitstop: 4, push: 3.2,
-    height: "mid", box: { x: 16, y: 120, w: 58, h: 24 },
-  },
-  mp: {
-    id: "mp", label: "中拳", kind: "normal", pose: "punchMedium",
-    startup: 6, active: 4, recovery: 11,
-    damage: 60, hitstun: 22, blockstun: 14, hitstop: 5, push: 3.8,
-    height: "mid", box: { x: 18, y: 118, w: 68, h: 26 },
-  },
-  hp: {
-    id: "hp", label: "重拳", kind: "normal", pose: "punchHeavy",
-    startup: 10, active: 5, recovery: 18,
-    damage: 80, hitstun: 27, blockstun: 21, hitstop: 7, push: 5,
-    height: "mid", box: { x: 22, y: 122, w: 78, h: 28 },
-  },
-  lk: {
-    id: "lk", label: "轻脚", kind: "normal", pose: "whipKick", swing: true,
-    windup: "whipStart", recover: "whipStart",
-    startup: 5, active: 3, recovery: 11,
-    damage: 30, hitstun: 16, blockstun: 10, hitstop: 4, push: 3.4,
-    height: "mid", box: { x: 18, y: 36, w: 62, h: 28 },
-  },
-  mk: {
-    id: "mk", label: "中脚", kind: "normal", pose: "kickMedium",
-    startup: 9, active: 3, recovery: 18,
-    damage: 70, hitstun: 25, blockstun: 17, hitstop: 6, push: 4.6,
-    height: "mid", box: { x: 18, y: 96, w: 76, h: 30 },
-  },
-  hk: {
-    id: "hk", label: "重脚", kind: "normal", pose: "kickHeavy",
-    startup: 12, active: 4, recovery: 20,
-    damage: 90, hitstun: 33, blockstun: 25, hitstop: 8, push: 6.5,
-    height: "mid", box: { x: 14, y: 124, w: 86, h: 36 },
-  },
+export const poseOf = (fighter, name) => {
+  const pose = own(fighter && fighter.def && fighter.def.poses, name);
+  return pose !== undefined ? pose : POSES[name];
 };
 
-const KEN_NORMALS = {
-  lp: {
-    id: "lp", label: "轻拳", kind: "normal", pose: "punch",
-    startup: 4, active: 3, recovery: 7,
-    damage: 30, hitstun: 14, blockstun: 9, hitstop: 4, push: 3.2,
-    height: "mid", box: { x: 16, y: 120, w: 58, h: 24 },
-  },
-  mp: {
-    id: "mp", label: "中拳", kind: "normal", pose: "punchMedium",
-    startup: 5, active: 4, recovery: 14,
-    damage: 60, hitstun: 22, blockstun: 16, hitstop: 5, push: 3.8,
-    height: "mid", box: { x: 18, y: 118, w: 68, h: 26 },
-  },
-  hp: {
-    id: "hp", label: "重拳", kind: "normal", pose: "punchHeavy",
-    startup: 10, active: 5, recovery: 17,
-    damage: 80, hitstun: 25, blockstun: 20, hitstop: 7, push: 5,
-    height: "mid", box: { x: 22, y: 122, w: 78, h: 28 },
-  },
-  lk: {
-    id: "lk", label: "轻脚", kind: "normal", pose: "kick",
-    startup: 5, active: 2, recovery: 12,
-    damage: 30, hitstun: 14, blockstun: 12, hitstop: 4, push: 3.4,
-    height: "mid", box: { x: 16, y: 82, w: 64, h: 26 },
-  },
-  mk: {
-    id: "mk", label: "中脚", kind: "normal", pose: "kickMedium",
-    startup: 8, active: 3, recovery: 20,
-    damage: 60, hitstun: 26, blockstun: 18, hitstop: 6, push: 4.6,
-    height: "mid", box: { x: 18, y: 96, w: 76, h: 30 },
-  },
-  hk: {
-    id: "hk", label: "重脚", kind: "normal", pose: "kickHeavy",
-    startup: 12, active: 2, recovery: 23,
-    damage: 80, hitstun: 26, blockstun: 20, hitstop: 8, push: 6.5,
-    height: "mid", box: { x: 14, y: 124, w: 86, h: 36 },
-  },
+/**
+ * 取招式数据：角色完整招式表 def.moves 优先（值设为 null 可屏蔽该招式），
+ * 其次角色站立普攻 def.normals，最后回落通用 MOVES。
+ */
+export const moveOf = (fighter, id) => {
+  const def = fighter && fighter.def;
+  if (def) {
+    const m = own(def.moves, id);
+    if (m !== undefined) return m;
+    const n = own(def.normals, id);
+    if (n !== undefined) return n;
+  }
+  return MOVES[id];
 };
 
-/** 取招式数据：角色专属站立普攻优先，其余走通用 MOVES 表。 */
-export const moveOf = (fighter, id) =>
-  (fighter && fighter.def && fighter.def.normals && fighter.def.normals[id]) || MOVES[id];
+/** 角色骨骼长度：未配置则用通用 LENGTHS。 */
+export const lengthsOf = (fighter) =>
+  (fighter && fighter.def && fighter.def.lengths) || LENGTHS;
 
-/** 配色。palette 之外还带 name / cn。 */
-export const FIGHTERS = {
-  ryu: {
-    id: "ryu",
-    name: "RYU",
-    cn: "隆",
-    normals: RYU_NORMALS,
-    palette: {
-      gi: "#efe9da",
-      giShade: "#cec6b2",
-      pants: "#e7e0cd",
-      pantsShade: "#c6bda8",
-      skin: "#e8b487",
-      skinShade: "#c99465",
-      hair: "#3b2a1e",
-      hairHi: "#5b4230",
-      belt: "#23252c",
-      beltShade: "#14161b",
-      headband: "#d5372c",
-      headbandTail: "#b52a22",
-      trim: "#bdb4a1",
-      eye: "#241d19",
-      fire: "#8fd6ff",
-      fire2: "#3f8cff",
-    },
-  },
-  ken: {
-    id: "ken",
-    name: "KEN",
-    cn: "肯",
-    normals: KEN_NORMALS,
-    palette: {
-      gi: "#c9302c",
-      giShade: "#96211f",
-      pants: "#b52a26",
-      pantsShade: "#871d1b",
-      skin: "#f2c69a",
-      skinShade: "#d3a371",
-      hair: "#e5bd57",
-      hairHi: "#f6d982",
-      belt: "#1f2127",
-      beltShade: "#111317",
-      headband: null,
-      headbandTail: null,
-      trim: "#e8c9b8",
-      eye: "#241d19",
-      fire: "#ffb64d",
-      fire2: "#ff6a2c",
-    },
-  },
-};
+/** 角色受击盒：未配置则用通用 HURT。 */
+export const hurtOf = (fighter) =>
+  (fighter && fighter.def && fighter.def.hurt) || HURT;
 
 /** CPU 三档难度。index 1..3 */
 export const DIFFICULTY = [

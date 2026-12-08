@@ -5,7 +5,7 @@
     <!-- 顶部 HUD -->
     <div class="hud" v-if="screen !== 'title'">
       <div class="hud-side left">
-        <div class="hud-name"><b>隆</b><span>RYU</span></div>
+        <div class="hud-name"><b>{{ hud.p1Name }}</b><span>{{ hud.p1Tag }}</span></div>
         <div class="hp-bar">
           <i class="hp-ghost" :style="{ width: hud.p1 + '%' }"></i>
           <i class="hp-fill" :style="{ width: hud.p1 + '%' }"></i>
@@ -19,7 +19,7 @@
       </div>
 
       <div class="hud-side right">
-        <div class="hud-name"><b>{{ hud.practice ? '木人' : '肯' }}</b><span>{{ hud.practice ? 'DUMMY' : 'KEN' }}</span></div>
+        <div class="hud-name"><b>{{ hud.practice ? '木人' : hud.p2Name }}</b><span>{{ hud.practice ? 'DUMMY' : hud.p2Tag }}</span></div>
         <div class="hp-bar">
           <i class="hp-ghost" :style="{ width: hud.p2 + '%' }"></i>
           <i class="hp-fill" :style="{ width: hud.p2 + '%' }"></i>
@@ -84,8 +84,33 @@
     <div class="overlay title" v-if="screen === 'title'">
       <div class="panel">
         <p class="eyebrow">MOBILE 2D FIGHTING · 立回</p>
-        <h1 class="logo">立回<em>RYU <i>VS</i> KEN</em></h1>
+        <h1 class="logo">立回<em>{{ p1Def.name }} <i>VS</i> {{ p2Def.name }}</em></h1>
         <p class="lead">黄昏天台上的立回对决。拉开距离，抓住破绽，三局两胜。</p>
+
+        <div class="char-pick">
+          <div class="char-row">
+            <span class="char-label">你</span>
+            <button
+              v-for="c in fighters"
+              :key="'p1-' + c.id"
+              type="button"
+              class="char-cell"
+              :class="{ on: p1Char === c.id }"
+              @click="pickChar('p1', c.id)"
+            >{{ c.cn }}<em>{{ c.name }}</em></button>
+          </div>
+          <div class="char-row">
+            <span class="char-label">对手</span>
+            <button
+              v-for="c in fighters"
+              :key="'p2-' + c.id"
+              type="button"
+              class="char-cell"
+              :class="{ on: p2Char === c.id }"
+              @click="pickChar('p2', c.id)"
+            >{{ c.cn }}<em>{{ c.name }}</em></button>
+          </div>
+        </div>
 
         <div class="menu-grid">
           <button
@@ -118,7 +143,7 @@
       <div class="panel result-panel">
         <p class="eyebrow">MATCH OVER</p>
         <h2 class="verdict" :class="hud.matchWinner">{{ resultTitle }}</h2>
-        <p class="score"><b>隆</b>{{ hud.p1Wins }}<i>:</i>{{ hud.p2Wins }}<b>肯</b></p>
+        <p class="score"><b>{{ hud.p1Name }}</b>{{ hud.p1Wins }}<i>:</i>{{ hud.p2Wins }}<b>{{ hud.p2Name }}</b></p>
         <div class="actions">
           <button type="button" class="cta" @click="rematch">再战</button>
           <button type="button" class="ghost" @click="backToTitle">回到标题</button>
@@ -145,6 +170,7 @@ import { Game } from "./RyuKenFight/engine.js";
 import { Renderer } from "./RyuKenFight/render.js";
 import { FightInput } from "./RyuKenFight/input.js";
 import { DIFFICULTY, STEP } from "./RyuKenFight/data.js";
+import { FIGHTERS } from "./RyuKenFight/characters/index.js";
 
 const initialHud = () => ({
   phase: "title",
@@ -153,6 +179,10 @@ const initialHud = () => ({
   seconds: 60,
   p1: 100,
   p2: 100,
+  p1Name: FIGHTERS.ryu.cn,
+  p1Tag: FIGHTERS.ryu.name,
+  p2Name: FIGHTERS.ken.cn,
+  p2Tag: FIGHTERS.ken.name,
   p1Wins: 0,
   p2Wins: 0,
   combo1: 0,
@@ -173,6 +203,9 @@ export default {
       screen: "title",
       paused: false,
       difficulty: 2,
+      p1Char: "ryu",
+      p2Char: "ken",
+      fighters: Object.values(FIGHTERS),
       showBoxes: false,
       hud: initialHud(),
       knob: { x: 0, y: 0 },
@@ -183,6 +216,12 @@ export default {
   computed: {
     difficulties() {
       return DIFFICULTY.slice(1);
+    },
+    p1Def() {
+      return FIGHTERS[this.p1Char] || FIGHTERS.ryu;
+    },
+    p2Def() {
+      return FIGHTERS[this.p2Char] || FIGHTERS.ken;
     },
     knobStyle() {
       return {
@@ -309,14 +348,26 @@ export default {
       }
     },
 
+    pickChar(side, id) {
+      if (side === "p1") this.p1Char = id;
+      else this.p2Char = id;
+      // 标题界面背景也即时换成新角色
+      if (this.game && this.screen === "title") {
+        this.game.setFighters(this.p1Char, this.p2Char);
+        this.sync();
+      }
+    },
+
     startGame() {
       if (!this.game) return;
+      this.game.setFighters(this.p1Char, this.p2Char);
       this.game.startMatch(this.difficulty);
       this.enterPlay();
     },
 
     startPractice() {
       if (!this.game) return;
+      this.game.setFighters(this.p1Char, this.p2Char);
       this.game.startPractice();
       this.enterPlay();
     },
@@ -885,6 +936,65 @@ export default {
   font-size: clamp(11px, 2vmin, 14px);
   line-height: 1.7;
   color: rgba(255, 226, 195, 0.72);
+}
+
+.char-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 14px 0 0;
+}
+
+.char-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.char-label {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  width: 2.6em;
+  padding: 0 4px;
+  font-size: clamp(10px, 1.8vmin, 13px);
+  letter-spacing: 0.1em;
+  color: rgba(255, 214, 160, 0.75);
+}
+
+.char-cell {
+  flex: 1 1 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 214, 150, 0.28);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f0d6b0;
+  font-size: clamp(12px, 2vmin, 14px);
+  cursor: pointer;
+  transition: background 0.08s ease, border-color 0.08s ease;
+}
+
+.char-cell em {
+  font-style: normal;
+  font-size: 0.8em;
+  letter-spacing: 0.08em;
+  opacity: 0.55;
+}
+
+.char-cell:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.char-cell.on {
+  border-color: #ffd98f;
+  background: rgba(255, 159, 44, 0.22);
+  color: #ffe3b8;
+  font-weight: 700;
 }
 
 .menu-grid {

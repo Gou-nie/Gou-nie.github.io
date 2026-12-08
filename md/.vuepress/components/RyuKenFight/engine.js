@@ -6,11 +6,12 @@
  */
 
 import {
-  MOVES, FIGHTERS, HURT, GRAVITY, JUMP_VY, ROUND_TICKS, ROUND_SECONDS,
+  GRAVITY, JUMP_VY, ROUND_TICKS, ROUND_SECONDS,
   WINS_NEEDED, STAGE_HALF, MIN_SEPARATION, HEALTH_MAX, DIFFICULTY,
   TICK_RATE, DASH_SPEED, BACKDASH_SPEED, DASH_TICKS, WALK_FWD, WALK_BACK,
-  TATSU_SPIN, moveOf,
+  TATSU_SPIN, moveOf, hurtOf,
 } from "./data.js";
+import { FIGHTERS } from "./characters/index.js";
 import { CpuAi } from "./ai.js";
 import { MotionTracker } from "./input.js";
 
@@ -84,7 +85,8 @@ export class Fighter {
     const crouched = this.crouching ||
       this.state === "crouch" ||
       !!(action && action.crouch);
-    const base = this.airborne ? HURT.air : crouched ? HURT.crouch : HURT.stand;
+    const H = hurtOf(this);
+    const base = this.airborne ? H.air : crouched ? H.crouch : H.stand;
     const lift = this.y + this.lift;
     return { w: base.w, h: base.h, yc: base.yc + lift };
   }
@@ -378,6 +380,16 @@ export class Game {
   }
 
   // ————————————————————— 流程 —————————————————————
+
+  /** 更换双方角色；传非法 id 时保持原角色。 */
+  setFighters(p1Id, p2Id) {
+    const id1 = FIGHTERS[p1Id] ? p1Id : this.p1.def.id;
+    const id2 = FIGHTERS[p2Id] ? p2Id : this.p2.def.id;
+    if (id1 === this.p1.def.id && id2 === this.p2.def.id) return;
+    this.p1 = new Fighter(id1, -150, 1);
+    this.p2 = new Fighter(id2, 150, -1);
+    this.motion.clear();
+  }
 
   startMatch(level = 2) {
     this.mode = "match";
@@ -737,7 +749,8 @@ export class Game {
   // ————————————————————— 飞行道具 —————————————————————
 
   spawnProjectile(f) {
-    const m = MOVES.hadouken;
+    const m = moveOf(f, "hadouken");
+    if (!m || !m.proj) return;
     this.projectiles.push({
       x: f.x + f.facing * 50,
       y: 96,
@@ -902,6 +915,10 @@ export class Game {
       seconds: this.phase === "title" ? ROUND_SECONDS : sec,
       p1: Math.round((this.p1.health / HEALTH_MAX) * 100),
       p2: Math.round((this.p2.health / HEALTH_MAX) * 100),
+      p1Name: this.p1.def.cn,
+      p1Tag: this.p1.def.name,
+      p2Name: this.p2.def.cn,
+      p2Tag: this.p2.def.name,
       p1Wins: this.p1Wins,
       p2Wins: this.p2Wins,
       combo1: this.p1.combo >= 2 ? this.p1.combo : 0,

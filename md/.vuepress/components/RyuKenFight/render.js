@@ -5,11 +5,23 @@
  * 不依赖任何图片资源。
  */
 
-import { LENGTHS, MOVES, POSES, STAGE_HALF, TATSU_SPIN, moveOf } from "./data.js";
+import { lengthsOf, poseOf, STAGE_HALF, TATSU_SPIN, moveOf } from "./data.js";
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const lerp = (a, b, t) => a + (b - a) * t;
 const easeOut = (t) => 1 - Math.pow(1 - t, 3);
+const easeIn = (t) => t * t * t;
+const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const smoothStep = (t) => t * t * (3 - 2 * t);
+
+/** 关键帧缓动表，按招式数据的 ease 字段取用 */
+const EASES = {
+  linear: (t) => t,
+  in: easeIn,
+  out: easeOut,
+  inOut: easeInOut,
+  smooth: smoothStep,
+};
 
 // 站姿上半身 yaw：约 46°，让默认站姿是半侧对观众而不是纯侧面。
 // pose.twist 是在此基础上的额外拧转，负值把胸口拧回侧身（5LK 打击帧用）。
@@ -51,6 +63,7 @@ function lerpPose(a, b, t) {
     turn: lerp(a.turn == null ? 1 : a.turn, b.turn == null ? 1 : b.turn, t),
     twist: lerp(a.twist || 0, b.twist || 0, t),
     spin: lerp(a.spin || 0, b.spin || 0, t),
+    spinKick: a.spinKick || b.spinKick,
     drop: lerp(a.drop, b.drop, t),
     autoGround: t < 0.5 ? a.autoGround : b.autoGround,
   };
@@ -91,19 +104,59 @@ function idlePose(f, time) {
   };
 }
 
+/**
+ * 多关键帧招式动作（可选）。
+ *
+ * move.keyframes = [{ frame, pose, ease }]
+ * - frame：相对招式起始的 tick，范围 0 ~ startup+active+recovery
+ * - pose：姿势名，走 poseOf（角色 poses 优先，回落通用 POSES）
+ * - ease：本关键帧与上一关键帧之间这段的缓动（linear/in/out/inOut/smooth）
+ *
+ * 首帧之前、末帧之后到招式结束都由 base（站立/蹲防）自动补间，
+ * 因此动作结束能无缝回到立回姿势。未配置 keyframes 的招式仍走旧三段式。
+ */
+function keyframePose(f, m, base) {
+  const kfs = m.keyframes;
+  const total = m.startup + m.active + m.recovery;
+  const fr = clamp(f.actionFrame, 0, total);
+
+  let prev = null;
+  let next = null;
+  for (let i = 0; i < kfs.length; i++) {
+    if (kfs[i].frame <= fr) prev = kfs[i];
+    else { next = kfs[i]; break; }
+  }
+
+  const poseA = prev ? (poseOf(f, prev.pose) || base) : base;
+  if (!next) {
+    if (!prev || prev.frame >= total) return poseA;
+    // 最后一个关键帧到收招结束：缓慢回到 base
+    const t = smoothStep(clamp((fr - prev.frame) / Math.max(1, total - prev.frame), 0, 1));
+    return lerpPose(poseA, base, t);
+  }
+
+  const poseB = poseOf(f, next.pose) || base;
+  const from = prev ? prev.frame : 0;
+  const raw = clamp((fr - from) / Math.max(1, next.frame - from), 0, 1);
+  const ease = EASES[next.ease] || EASES.smooth;
+  return lerpPose(poseA, poseB, ease(raw));
+}
+
 function fighterPose(f, time) {
-  if (f.state === "ko") return POSES.ko;
-  if (f.state === "hit") return POSES.hit;
-  if (f.state === "win") return POSES.win;
-  if (f.state === "block") return f.crouchingInput ? POSES.crouchBlock : POSES.block;
+  if (f.state === "ko") return poseOf(f, "ko");
+  if (f.state === "hit") return poseOf(f, "hit");
+  if (f.state === "win") return poseOf(f, "win");
+  if (f.state === "block") return f.crouchingInput ? poseOf(f, "crouchBlock") : poseOf(f, "block");
 
   const m = f.state === "attack" && f.actionId ? moveOf(f, f.actionId) : null;
   if (m) {
-    const target = POSES[m.pose] || POSES.punch;
     // 蹲招从蹲姿出发、收回蹲姿，避免从站立姿态插值造成跳变
-    const base = m.crouch && f.crouchingInput ? POSES.crouch : POSES.idle;
+    const base = m.crouch && f.crouchingInput ? poseOf(f, "crouch") : poseOf(f, "idle");
+    // 配了关键帧的招式走多段动作，不再用单一目标姿势
+    if (m.keyframes && m.keyframes.length) return keyframePose(f, m, base);
+    const target = poseOf(f, m.pose) || poseOf(f, "punch");
     // 起手姿势：从专属 windup 出发，收招仍回 base，避免收招结束瞬间跳回站姿
-    const startBase = m.windup ? (POSES[m.windup] || base) : base;
+    const startBase = m.windup ? (poseOf(f, m.windup) || base) : base;
     const aStart = m.startup;
     const aEnd = m.startup + m.active;
     if (f.actionFrame < aStart) {
@@ -115,36 +168,35 @@ function fighterPose(f, time) {
     }
     if (f.actionFrame < aEnd) return target;
     // 收招目标：5LK 先回到起手的直膝姿势，再交给 idle，避免收腿时弯膝
-    const endBase = m.recover ? (POSES[m.recover] || base) : base;
+    const endBase = m.recover ? (poseOf(f, m.recover) || base) : base;
     const t = easeOut(clamp((f.actionFrame - aEnd) / Math.max(1, m.recovery), 0, 1));
     return lerpPose(target, endBase, t);
   }
 
-  if (f.airborne) return POSES.jump;
+  if (f.airborne) return poseOf(f, "jump");
   const crouchBlend = f.crouchBlend == null
     ? (f.crouching || f.state === "crouch" ? 1 : 0)
     : f.crouchBlend;
   if (f.crouching || f.state === "crouch") {
-    const p = f.holdingBack ? POSES.crouchBlock : POSES.crouch;
-    return lerpPose(POSES.idle, p, easeOut(crouchBlend));
+    const p = f.holdingBack ? poseOf(f, "crouchBlock") : poseOf(f, "crouch");
+    return lerpPose(poseOf(f, "idle"), p, easeOut(crouchBlend));
   }
-  if (f.state === "dash") return POSES.dash;
+  if (f.state === "dash") return poseOf(f, "dash");
   if (f.state === "walkF" || f.state === "walkB") {
     let p = walkPose(f.walkPhase);
-    if (f.state === "walkB" && f.holdingBack) p = lerpPose(p, POSES.block, 0.65);
-    if (crouchBlend > 0) p = lerpPose(POSES.crouch, p, easeOut(1 - crouchBlend));
+    if (f.state === "walkB" && f.holdingBack) p = lerpPose(p, poseOf(f, "block"), 0.65);
+    if (crouchBlend > 0) p = lerpPose(poseOf(f, "crouch"), p, easeOut(1 - crouchBlend));
     return p;
   }
 
   let p = idlePose(f, time);
-  if (f.holdingBack) p = lerpPose(p, POSES.block, 0.9);
-  if (crouchBlend > 0) p = lerpPose(POSES.crouch, p, easeOut(1 - crouchBlend));
+  if (f.holdingBack) p = lerpPose(p, poseOf(f, "block"), 0.9);
+  if (crouchBlend > 0) p = lerpPose(poseOf(f, "crouch"), p, easeOut(1 - crouchBlend));
   return p;
 }
 
 /** 正向运动学：把角度解成局部关节坐标（+x 为面向，-y 向上） */
-function solvePose(p) {
-  const L = LENGTHS;
+function solvePose(p, L) {
   const pelvis = { x: 0, y: L.pelvis + (p.drop || 0) };
   const lean = p.torso;
   const neck = {
@@ -161,8 +213,11 @@ function solvePose(p) {
   const upperYaw = upperYawOf(p);
   const shoulderSpread = -Math.sin(upperYaw) * 10;
   const hipSpread = Math.sin(upperYaw) * 5;
-  const shF = { x: neck.x + 3 + shoulderSpread, y: neck.y + 5 };
-  const shB = { x: neck.x - 2 - shoulderSpread, y: neck.y + 8 };
+  // 拧转时肩线倾斜：以默认站姿为基准，近侧肩随转体抬起，远侧下沉，
+  // 3/4 转身的肩线才能读出角度（默认站姿下为 0，不影响既有动作）。
+  const yawTilt = Math.sin(upperYaw - STANCE_YAW) * 7;
+  const shF = { x: neck.x + 3 + shoulderSpread, y: neck.y + 5 + yawTilt };
+  const shB = { x: neck.x - 2 - shoulderSpread, y: neck.y + 8 - yawTilt * 0.6 };
   const hipF = { x: pelvis.x + 4 + hipSpread, y: pelvis.y + 2 };
   const hipB = { x: pelvis.x - 4 - hipSpread, y: pelvis.y + 2 };
 
@@ -232,7 +287,7 @@ function drawShadow(ctx, f) {
  * 压缩不会到 0（留 0.26 宽度），避免整帧消失。
  */
 function tatsuSpin(f) {
-  const m = MOVES.tatsu;
+  const m = moveOf(f, "tatsu");
   const aStart = m.startup;
   const aEnd = m.startup + m.active;
   const fr = f.actionFrame;
@@ -246,7 +301,7 @@ function tatsuSpin(f) {
 
 /** 旋风腿离地高度：起手后快速轻浮，收招落地 */
 function tatsuHover(f) {
-  const m = MOVES.tatsu;
+  const m = moveOf(f, "tatsu");
   const aStart = m.startup;
   const aEnd = m.startup + m.active;
   const fr = f.actionFrame;
@@ -261,8 +316,10 @@ function drawFighter(ctx, f, time) {
   const spinning = f.state === "attack" && f.actionId === "tatsu";
   const spin = spinning ? tatsuSpin(f) : 1;
   const hover = spinning ? tatsuHover(f) : 0;
-  const j = solvePose(pose);
+  const L = lengthsOf(f);
+  const j = solvePose(pose, L);
   const p = f.flash > 0 ? WHITE : f.def.palette;
+  const art = f.def.art || {};
 
   drawShadow(ctx, f);
 
@@ -280,7 +337,10 @@ function drawFighter(ctx, f, time) {
   const bodySpin = pose.spin || 0;
   const spinCos = Math.cos(bodySpin);
   const spinK = (spinCos < 0 ? -1 : 1) * Math.max(0.68, Math.abs(spinCos));
-  const bodyAnchor = j.legF.c.x;
+  // spinKick = "F"：前腿踢（5MK/5HK 的回旋踢），支撑腿换成后腿，
+  // 缩放轴改绕后脚，踢腿换成前腿按原尺寸画在躯干之上。
+  const kickF = pose.spinKick === "F";
+  const bodyAnchor = kickF ? j.legB.c.x : j.legF.c.x;
   const backAlpha = clamp((bodySpin - 0.9) / 0.4, 0, 1);
   const faceAlpha = 1 - backAlpha;
   ctx.save();
@@ -318,24 +378,27 @@ function drawFighter(ctx, f, time) {
   // 如果还画在躯干后面，观感就是“从屏幕里侧绕过去”，旋转方向会读反。
   const legNear = Math.abs(bodySpin) > 0.05;
   const drawBackLeg = () => {
-    const bp = legNear ? p.pants : p.pantsShade;
-    const bs = legNear ? p.skin : p.skinShade;
+    const bp = legNear && !kickF ? p.pants : p.pantsShade;
+    const bs = legNear && !kickF ? p.skin : p.skinShade;
     line(j.legB.a, j.legB.b, 15, bp);
     line(j.legB.b, j.legB.c, 11.5, bp);
     ellipse(j.legB.c.x + 5, j.legB.c.y - 1, 9.5, 5, bs);
   };
+  const drawFrontLeg = () => {
+    line(j.legF.a, j.legF.b, 16, p.pants);
+    line(j.legF.b, j.legF.c, 12.5, p.pants);
+    ellipse(j.legF.c.x + 5, j.legF.c.y - 1, 10, 5.2, p.skin);
+  };
 
-  // 后腿、后手
-  if (!legNear) drawBackLeg();
+  // 后腿、后手（前腿踢时后腿是支撑腿，照常在缩放的躯干后面画）
+  if (!legNear || kickF) drawBackLeg();
 
   line(j.armB.a, j.armB.b, 12, p.giShade);
   line(j.armB.b, j.armB.c, 8.5, p.skinShade);
   circle(j.armB.c.x, j.armB.c.y, 5.5, p.skinShade);
 
-  // 前腿
-  line(j.legF.a, j.legF.b, 16, p.pants);
-  line(j.legF.b, j.legF.c, 12.5, p.pants);
-  ellipse(j.legF.c.x + 5, j.legF.c.y - 1, 10, 5.2, p.skin);
+  // 前腿（前腿踢+转身时跳过，最后按原尺寸重画在躯干之上）
+  if (!(legNear && kickF)) drawFrontLeg();
 
   // 道服下摆
   const skirtSway = Math.sin(f.walkPhase) * 2;
@@ -359,6 +422,18 @@ function drawFighter(ctx, f, time) {
   const yawW = Math.sin(Math.min(Math.PI / 2, Math.abs(uy)));
   const pelvisHalf = 13 + yawW * 4;
   const neckHalf = 16 + yawW * 8;
+  // 胸口拧离镜头（uy 变小/转负）时，正面的衣襟和腰带结淡出、背缝浮现，
+  // 让平涂骨骼也能读出“转身”而不是只有肩点位移。默认站姿 uy≈0.8，完全正面。
+  const chestBack = clamp((0.35 - uy) / 0.6, 0, 1);
+  // 整身 spin（鞭腿/回旋踢）时 faceAlpha 已随转身淡出，躯干的背身底色、后领口
+  // 和暗面还要能单独由 backAlpha 触发，否则只剩一条平涂的正面躯干，
+  // 看不出人已经背对镜头。
+  const backTurn = Math.max(chestBack, backAlpha);
+  const frontAlpha = faceAlpha * (1 - chestBack);
+  // 胸口转向对手（uy 小于站姿）时，胸口中线、衣襟和腰带结在屏幕上整体往前方偏，
+  // 平涂的正面也能读出「胸口在转」；默认站姿 uy≈0.8 时位移为 0，不影响既有姿势。
+  const chestTurn = clamp(STANCE_YAW - uy, -0.5, 0.9);
+  const chestShift = Math.sin(chestTurn) * neckHalf * 0.6;
 
   ctx.fillStyle = p.gi;
   ctx.strokeStyle = p.giShade;
@@ -372,27 +447,62 @@ function drawFighter(ctx, f, time) {
   ctx.fill();
   ctx.stroke();
 
-  // 远侧胸腔压暗：朝观众转时远侧在屏幕 +x 一侧，
-  // 配合肩点展开和脸部偏转，让 3/4 转身读得出来。
-  // 这是“正面”线索，整身转到背面时要和脸一起淡出，否则胸还像正面、头已经背过去了。
-  if (yawW > 0.05 && faceAlpha > 0.01) {
+  // 背身底色：胸口拧离镜头（或整身 spin 转过背）时整块道服先压暗，
+  // 读作“这面不是正面胸襟”。
+  if (backTurn > 0.01) {
     ctx.save();
-    ctx.globalAlpha = 0.38 * faceAlpha;
-    ctx.fillStyle = p.giShade;
+    ctx.globalAlpha = 0.6 * backTurn;
+    ctx.fillStyle = p.giBack || p.giShade;
     ctx.beginPath();
-    ctx.moveTo(j.pelvis.x, j.pelvis.y);
-    ctx.lineTo(j.neck.x, j.neck.y);
+    ctx.moveTo(j.pelvis.x + px * pelvisHalf, j.pelvis.y + py * pelvisHalf);
     ctx.lineTo(j.neck.x + px * neckHalf, j.neck.y + py * neckHalf);
-    ctx.lineTo(j.pelvis.x + px * pelvisHalf, j.pelvis.y + py * pelvisHalf);
+    ctx.lineTo(j.neck.x - px * neckHalf, j.neck.y - py * neckHalf);
+    ctx.lineTo(j.pelvis.x - px * pelvisHalf, j.pelvis.y - py * pelvisHalf);
     ctx.closePath();
     ctx.fill();
     ctx.restore();
   }
 
-  // 背对镜头：后背中缝，前襟已经淡出，配合后脑勺读作转身
-  if (backAlpha > 0.01) {
+  // 胸腔暗面：正面站姿时远侧（+px 一侧）压暗，配合肩点展开和脸部偏转，
+  // 让 3/4 转身读得出来；胸口拧离镜头后暗面换到近侧并加重，
+  // 平涂的道服因此读作“背身”而不是正面。
+  // 整身转到背面时（bodySpin）要和脸一起淡出，否则胸还像正面、头已经背过去了。
+  const shadeSide = uy < 0 ? -1 : 1;
+  const shadeA = Math.max(0.38 * yawW * faceAlpha, 0.8 * backTurn);
+  if (shadeA > 0.02) {
     ctx.save();
-    ctx.globalAlpha = backAlpha * 0.5;
+    ctx.globalAlpha = shadeA;
+    ctx.fillStyle = p.giShade;
+    ctx.beginPath();
+    ctx.moveTo(j.pelvis.x, j.pelvis.y);
+    ctx.lineTo(j.neck.x, j.neck.y);
+    ctx.lineTo(j.neck.x + shadeSide * px * neckHalf, j.neck.y + shadeSide * py * neckHalf);
+    ctx.lineTo(j.pelvis.x + shadeSide * px * pelvisHalf, j.pelvis.y + shadeSide * py * pelvisHalf);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 背身时的后领口：胸口转离镜头后，在肩线下方画一条横向后领，
+  // 进一步区分“背面”与“正面胸襟”（正面是纵向衣襟）。正面朝向时完全不画。
+  if (backTurn > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = backTurn * 0.45;
+    const cw = neckHalf * 0.72;
+    ctx.strokeStyle = p.giShade;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(j.neck.x - cw, j.neck.y + 9);
+    ctx.quadraticCurveTo(j.neck.x, j.neck.y + 14, j.neck.x + cw, j.neck.y + 9);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 背对镜头：后背中缝，前襟已经淡出，配合后脑勺读作转身
+  const seamAlpha = Math.max(backAlpha, backTurn * 0.85);
+  if (seamAlpha > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = seamAlpha * 0.5;
     line(
       { x: j.neck.x, y: j.neck.y + 4 },
       { x: j.pelvis.x, y: j.pelvis.y - 2 },
@@ -402,18 +512,18 @@ function drawFighter(ctx, f, time) {
   }
 
   // 衣襟（转到背面时淡出，避免背身还看到前襟）
-  if (faceAlpha > 0.01) {
+  if (frontAlpha > 0.01) {
     ctx.save();
-    ctx.globalAlpha = faceAlpha;
+    ctx.globalAlpha = frontAlpha;
     const trimHalf = neckHalf * 0.56;
     line(
       { x: j.neck.x + px * trimHalf, y: j.neck.y + py * trimHalf },
-      { x: j.pelvis.x + 3, y: j.pelvis.y + 4 },
+      { x: j.pelvis.x + 3 + chestShift, y: j.pelvis.y + 4 },
       2.2, p.trim
     );
     line(
       { x: j.neck.x - px * trimHalf, y: j.neck.y - py * trimHalf },
-      { x: j.pelvis.x - 2, y: j.pelvis.y + 4 },
+      { x: j.pelvis.x - 2 + chestShift, y: j.pelvis.y + 4 },
       2.2, p.trim
     );
     ctx.restore();
@@ -426,19 +536,20 @@ function drawFighter(ctx, f, time) {
     8, p.belt
   );
   // 腰带结和飘带在身前，转到背面时和脸一起淡出
-  if (faceAlpha > 0.01) {
+  if (frontAlpha > 0.01) {
     ctx.save();
-    ctx.globalAlpha = faceAlpha;
-    circle(j.pelvis.x + px * 8, j.pelvis.y + py * 2, 4, p.belt);
+    ctx.globalAlpha = frontAlpha;
+    const knotX = j.pelvis.x + chestShift;
+    circle(knotX + px * 8, j.pelvis.y + py * 2, 4, p.belt);
     const tailWave = Math.sin(time * 3.4 + (f.id === "ken" ? 1.4 : 0)) * 2.4;
     line(
-      { x: j.pelvis.x + px * 8, y: j.pelvis.y + py * 2 },
-      { x: j.pelvis.x + px * 7 + tailWave, y: j.pelvis.y + py * 2 + 18 },
+      { x: knotX + px * 8, y: j.pelvis.y + py * 2 },
+      { x: knotX + px * 7 + tailWave, y: j.pelvis.y + py * 2 + 18 },
       3.6, p.beltShade
     );
     line(
-      { x: j.pelvis.x + px * 5, y: j.pelvis.y + py * 1 },
-      { x: j.pelvis.x + px * 5 - tailWave, y: j.pelvis.y + py * 1 + 14 },
+      { x: knotX + px * 5, y: j.pelvis.y + py * 1 },
+      { x: knotX + px * 5 - tailWave, y: j.pelvis.y + py * 1 + 14 },
       3, p.belt
     );
     ctx.restore();
@@ -446,10 +557,10 @@ function drawFighter(ctx, f, time) {
 
   // 头
   const hc = j.headCenter;
-  circle(hc.x, hc.y, LENGTHS.headR, p.skin);
+  circle(hc.x, hc.y, L.headR, p.skin);
   circle(hc.x - 11, hc.y + 1, 3.1, p.skinShade);
 
-  if (f.id === "ken") {
+  if (art.hair === "spiky") {
     // 金色刺发
     const spikes = [
       [-12, 0], [-15, -8], [-10, -9], [-13, -16], [-5, -12], [-3, -20],
@@ -519,22 +630,24 @@ function drawFighter(ctx, f, time) {
 
   // 后脑头发：从左侧盖过来，盖住近眼和嘴；右侧留一条脸颊和半只远眼。
   // 90° 转体不该一点脸都看不到，这里留出这个分寸。
-  if (backAlpha > 0.01) {
+  // 上半身拧离镜头时也按比例盖过来一部分，配合肩线倾斜读出“头随身体转”。
+  const headBack = Math.max(backAlpha, chestBack * 0.7 * faceAlpha);
+  if (headBack > 0.01) {
     ctx.save();
-    ctx.globalAlpha = backAlpha;
-    const backX = hc.x - 7 * backAlpha;
-    circle(backX, hc.y + 0.5, LENGTHS.headR + 1.4, p.hair);
-    ctx.globalAlpha = backAlpha * 0.45;
+    ctx.globalAlpha = headBack;
+    const backX = hc.x - 8.5 * headBack;
+    circle(backX, hc.y + 0.5, L.headR + 1.4, p.hair);
+    ctx.globalAlpha = headBack * 0.45;
     ctx.strokeStyle = p.hairHi;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(backX, hc.y + 1, LENGTHS.headR - 3, -0.4, 1.1);
+    ctx.arc(backX, hc.y + 1, L.headR - 3, -0.4, 1.1);
     ctx.stroke();
     ctx.restore();
   }
 
   // 红头带画在后脑头发之上，背面也看得到
-  if (f.id !== "ken") {
+  if (art.headband) {
     ctx.strokeStyle = p.headband;
     ctx.lineWidth = 5;
     ctx.beginPath();
@@ -569,8 +682,13 @@ function drawFighter(ctx, f, time) {
   ctx.restore();
   if (legNear) {
     ctx.save();
-    ctx.translate((spinK - 1) * (j.legB.a.x - bodyAnchor), 0);
-    drawBackLeg();
+    if (kickF) {
+      ctx.translate((spinK - 1) * (j.legF.a.x - bodyAnchor), 0);
+      drawFrontLeg();
+    } else {
+      ctx.translate((spinK - 1) * (j.legB.a.x - bodyAnchor), 0);
+      drawBackLeg();
+    }
     ctx.restore();
   }
 
